@@ -1,0 +1,15 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "voice-clone"
+version = "1.0.0"
+description = "LINUX VOICE CLONE STUDIO: record scenes and how you talk, keep your sayings, type and speak."
+requires-python = ">=3.10"
+# Core, never optional: the GUI toolkit (full PySide6, because microphone
+# capture lives in QtMultimedia, which Essentials does not carry) and numpy.
+dependencies = ["PySide6>=6.6,<7", "numpy==1.26.4"]  # pinned: engine tested on it, app tests pass on it
+
+[tool.setuptools]
+packages = ["voice_clone"]

@@ -1,0 +1,8 @@
+Vendored MIT engine source, exact versions tested 2026-12-16.
+chatterbox/  Resemble AI Chatterbox 0.1.7, commit ab55923c27757c90cfcc407baa57dc25a7d25217
+             (LICENSE-chatterbox.txt). One change: __init__.py version lookup
+             falls back to "0.1.7" because this copy is not a pip install.
+             Upstream retired/unmaintained since August 2026; MIT archive.
+perth/       Resemble AI PerTh 1.1.0, commit ff1c8ac55a976971245cdd53c18d6131ca00d993
+             (LICENSE-perth.txt), including its pretrained watermark checkpoint.
+Vendored so the user's PC needs no git and no guess about PyPI packages.
