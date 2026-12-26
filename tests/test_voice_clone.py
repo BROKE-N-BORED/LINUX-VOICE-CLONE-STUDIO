@@ -201,10 +201,71 @@ class StoreTests(unittest.TestCase):
                  clip("laugh", "friendly", "my kid", 1, kind="reaction"),
                  clip("long-reaction", "friendly", "my kid", 12, kind="reaction"),
                  clip("unconfirmed", "friendly", "my kid", 12, ok=False)]
-        best, why = pick_reference(clips, "friendly", "my kid")
+        best, why, flagged = pick_reference(clips, "friendly", "my kid")
         self.assertEqual(best["id"], "right"); self.assertIn("my kid", why)
-        none, why = pick_reference([clips[4]], "friendly", "my kid")
+        self.assertFalse(flagged)
+        none, why, flagged = pick_reference([clips[4]], "friendly", "my kid")
         self.assertIsNone(none); self.assertIn("do not count", why)
+
+    def test_reference_never_flagged_while_clean_exists(self):
+        # Audit fix: a clipped clip that matches mood+person+duration
+        # perfectly must still lose to any clean clip.
+        def clip(cid, mood, person, dur, flags=()):
+            return {"id": cid, "mood": mood, "person": person,
+                    "duration_cleaned": dur, "flags": list(flags),
+                    "kind": "scene", "transcript_confirmed": True,
+                    "rms": 0.12, "situation": cid}
+        perfect_but_clipped = clip("clipped", "friendly", "my kid", 12,
+                                   ("clipping",))
+        clean_other_mood = clip("clean", "tired", "customer", 12)
+        best, _why, flagged = pick_reference(
+            [perfect_but_clipped, clean_other_mood], "friendly", "my kid")
+        self.assertEqual(best["id"], "clean"); self.assertFalse(flagged)
+        # Only flagged clips exist: best of them, but flagged=True so the
+        # app can warn hard and let the user choose.
+        best, _why, flagged = pick_reference(
+            [perfect_but_clipped], "friendly", "my kid")
+        self.assertEqual(best["id"], "clipped"); self.assertTrue(flagged)
+
+    def test_cleanup_matches_old_numbers_and_is_fast(self):
+        # The FFT cleanup must give the same sound as the per-sample
+        # loop it replaced, and beat that loop head-to-head on the same
+        # machine at the same moment (an absolute seconds bound would
+        # measure VM load, not the code).
+        import math
+        import time
+        def old_high_pass(samples, rate, cutoff=70.0):
+            w0 = 2 * math.pi * cutoff / rate
+            alpha = math.sin(w0) / (2 * 0.7071); cos = math.cos(w0)
+            b0, b1, b2 = (1 + cos) / 2, -(1 + cos), (1 + cos) / 2
+            a0, a1, a2 = 1 + alpha, -2 * cos, 1 - alpha
+            b0, b1, b2, a1, a2 = b0 / a0, b1 / a0, b2 / a0, a1 / a0, a2 / a0
+            x = np.asarray(samples, dtype=np.float64); y = np.zeros_like(x)
+            x1 = x2 = y1 = y2 = 0.0
+            for i, x0 in enumerate(x):
+                y0 = b0 * x0 + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2
+                y[i] = y0; x2, x1, y2, y1 = x1, x0, y1, y0
+            return y.astype(np.float32)
+        x = tone(seconds=6, amp=0.25, silence=0.3)
+        start = time.time(); ref = old_high_pass(x, RATE); old_t = time.time() - start
+        start = time.time(); new = audio.high_pass(x, RATE); new_t = time.time() - start
+        self.assertLess(float(np.max(np.abs(new - ref))), 1e-4)
+        self.assertLess(new_t, old_t / 2)
+        y = audio.clean(tone(seconds=12, amp=0.25, silence=0.3), RATE)
+        self.assertAlmostEqual(audio.analyze(y, RATE)["rms"], 0.12, delta=0.035)
+
+    def test_engine_cancel_stops_download_and_generation(self):
+        # Cancel before anything starts: no network, no model load.
+        with self.assertRaises(engine.EngineCancelled):
+            engine.download_model(cancel=lambda: True)
+        with self.assertRaises(engine.EngineCancelled):
+            engine.generate("hello there.", "x.wav", "hi", "y.wav",
+                            cancel=lambda: True)
+        # Not cancelled: the plain not-installed errors still rule.
+        with self.assertRaises(engine.EngineError) as cm:
+            engine.generate("hello there.", "x.wav", "hi", "y.wav",
+                            cancel=lambda: False)
+        self.assertNotIsInstance(cm.exception, engine.EngineCancelled)
 
     def test_engine_is_honest(self):
         empty = Path(self.tmp.name) / "no-engine"
@@ -276,6 +337,40 @@ class InstallerLogic(unittest.TestCase):
             self.assertTrue(all(m in (0o100755, 0o100644) for m in modes.values()))
             self.assertTrue(any(n.endswith(".desktop") and m == 0o100755
                                 for n, m in modes.items()))
+
+    def test_installer_progress_window_and_honest_disk_size(self):
+        # Audit fix: the installer must never sit silent, and its size
+        # text must match a real install (about 5 GB total, not 4.3).
+        root = Path(__file__).resolve().parent.parent
+        sys.path.insert(0, str(root))
+        import installer
+        src = (root / "installer.py").read_text()
+        self.assertIn("class _ProgressWindow", src)
+        self.assertIn("run_streaming", src)
+        self.assertIn("about 5 GB total", installer.DISK_TEXT)
+        self.assertNotIn("4.3 GB", src)
+        self.assertNotIn("4.3 GB", (root / "README.md").read_text())
+        # pip lines feed the window: a percent becomes a percent, any
+        # other line becomes the detail text.
+        seen = []
+        class FakeProgress:
+            def post(self, kind, value=""):
+                seen.append((kind, value))
+        old = installer._PROGRESS
+        installer._PROGRESS = FakeProgress()
+        try:
+            installer._pip_line_to_progress(
+                "Downloading torch-2.6.0.whl (50%)")
+            installer._pip_line_to_progress("Installing collected packages")
+        finally:
+            installer._PROGRESS = old
+        self.assertIn(("percent", 50.0), seen)
+        self.assertTrue(any(k == "detail" and "Installing" in v
+                            for k, v in seen))
+        # Streaming runner returns the code and the full output.
+        code, out = installer.run_streaming(
+            [sys.executable, "-c", "print('hello progress')"])
+        self.assertEqual(code, 0); self.assertIn("hello progress", out)
 
 
 if __name__ == "__main__":

@@ -119,8 +119,41 @@ class MicCapture(QObject):
 
 class EngineWorker(QObject):
     """Download / generate off the window thread, so the window never
-    freezes during a 1.9 GB download or a slow CPU generation."""
+    freezes during a 1.9 GB download or a slow CPU generation. Cancel is
+    a plain flag the work checks between chunks and sentences; pressing
+    it stops the job and the window goes back to usable."""
     progress = Signal(float, str)
+    done = Signal(object)
+    failed = Signal(str)
+    cancelled = Signal()
+
+    def __init__(self, fn):
+        super().__init__()
+        self.fn = fn
+        self._cancelled = False
+
+    def cancel(self):
+        self._cancelled = True
+
+    def is_cancelled(self):
+        return self._cancelled
+
+    def run(self):
+        try:
+            self.done.emit(self.fn(lambda f, t: self.progress.emit(f, t),
+                                   self.is_cancelled))
+        except engine.EngineCancelled:
+            self.cancelled.emit()
+        except engine.EngineError as e:
+            self.failed.emit(str(e))
+        except Exception as e:  # never a silent dead button
+            self.failed.emit(f"Something went wrong: {e}")
+
+
+class KeepWorker(QObject):
+    """Saving a clip (cleanup included) off the window thread, so Keep
+    never freezes the window. The raw master copy and cleanup take real
+    seconds on a slow PC; the window shows a working bar meanwhile."""
     done = Signal(object)
     failed = Signal(str)
 
@@ -130,9 +163,7 @@ class EngineWorker(QObject):
 
     def run(self):
         try:
-            self.done.emit(self.fn(lambda f, t: self.progress.emit(f, t)))
-        except engine.EngineError as e:
-            self.failed.emit(str(e))
+            self.done.emit(self.fn())
         except Exception as e:  # never a silent dead button
             self.failed.emit(f"Something went wrong: {e}")
 
@@ -179,10 +210,14 @@ class MainWindow(QMainWindow):
         self.audio_out = QAudioOutput(self); self.player.setAudioOutput(self.audio_out)
         self.devices = QMediaDevices.audioInputs()
         self.prompts = []; self.index = 0; self.prompt = None
-        self.take = None; self.recording = False
+        self.take = None; self._take_flags = []; self.recording = False
         self.pending_redo_id = ""; self.pending_saying_id = ""
         self._collect = None; self.result_wav = None; self.reference = None
+        self.reference_flagged = False
         self._engine_thread = None; self._engine_worker = None
+        self._keep_thread = None; self._keep_worker = None
+        self._keep_ctx = None; self._engine_callbacks = None
+        self._flag_ok_ids = set()  # takes the user said to use despite warnings
         self.tabs = QTabWidget()
         self.tabs.addTab(self._record_screen(), "Record")
         self.tabs.addTab(self._voice_screen(), "My Voice")
@@ -190,6 +225,10 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(self._speak_screen(), "Type && Speak")
         self.setCentralWidget(self.tabs)
         self.refresh_voice()
+        # Mics come and go (USB, Bluetooth): keep the list honest.
+        self._devices_watcher = QMediaDevices(self)
+        self._devices_watcher.audioInputsChanged.connect(self._refresh_mics)
+        self._refresh_mics()
 
     # ---------------------------------------------------------------- Record
     def _record_screen(self):
@@ -202,12 +241,15 @@ class MainWindow(QMainWindow):
         self.mic_combo.currentIndexChanged.connect(self._mic_chosen)
         self.meter = QProgressBar(); self.meter.setRange(0, 100)
         self.meter.setFormat("mic level"); self.meter.setMaximumWidth(220)
+        refresh = QPushButton("Refresh mics")
+        refresh.clicked.connect(self._refresh_mics)
         noise = QPushButton("Check room noise")
         noise.clicked.connect(lambda: self._timed_check("noise"))
         lvl = QPushButton("Check my level")
         lvl.clicked.connect(lambda: self._timed_check("level"))
         row.addWidget(self.mic_combo, 1); row.addWidget(self.meter)
-        row.addWidget(noise); row.addWidget(lvl); sv.addLayout(row)
+        row.addWidget(refresh); row.addWidget(noise); row.addWidget(lvl)
+        sv.addLayout(row)
         self.setup_status = label(
             "Pick your mic above, then talk: the bar should move when you speak. "
             "Use the same mic, the same chair, and about a hand's width between "
@@ -250,11 +292,44 @@ class MainWindow(QMainWindow):
         v.addWidget(self.transcript)
         row = QHBoxLayout()
         self.confirm = QCheckBox("These are exactly the words I said")
-        keep = QPushButton("Keep this clip"); keep.clicked.connect(self._keep)
+        self.keep_btn = QPushButton("Keep this clip")
+        self.keep_btn.clicked.connect(self._keep)
         redo = QPushButton("Redo this take"); redo.clicked.connect(self._discard_take)
-        row.addWidget(self.confirm, 1); row.addWidget(redo); row.addWidget(keep)
+        row.addWidget(self.confirm, 1); row.addWidget(redo); row.addWidget(self.keep_btn)
         v.addLayout(row)
+        self.keep_bar = QProgressBar(); self.keep_bar.setRange(0, 0)
+        self.keep_bar.setFormat("Saving your clip and cleaning the sound...")
+        self.keep_bar.setVisible(False)
+        v.addWidget(self.keep_bar)
         return page
+
+    # ------------------------------------------------------------- microphones
+    NO_MIC_TEXT = ("No microphone was found. Check that a mic is plugged in "
+                   "or turned on, check it is not muted, then click "
+                   "Refresh mics.")
+
+    def _no_mic(self):
+        return not self.devices
+
+    def _refresh_mics(self):
+        """Rebuild the mic list from what the computer sees right now.
+        Nothing gets selected for the user; if the mic they had picked
+        is still there, it stays picked."""
+        current = self.mic_combo.currentText()
+        self.devices = QMediaDevices.audioInputs()
+        self.mic_combo.blockSignals(True)
+        self.mic_combo.clear()
+        self.mic_combo.addItems([d.description() for d in self.devices])
+        self.mic_combo.setPlaceholderText(
+            "No microphone found" if not self.devices
+            else "Choose your microphone")
+        idx = self.mic_combo.findText(current) if current else -1
+        self.mic_combo.setCurrentIndex(idx)
+        self.mic_combo.blockSignals(False)
+        if not self.devices:
+            self.setup_status.setText(self.NO_MIC_TEXT)
+        elif idx >= 0:
+            self._mic_chosen(idx)
 
     def _device(self):
         i = self.mic_combo.currentIndex()
@@ -276,7 +351,9 @@ class MainWindow(QMainWindow):
 
     def _timed_check(self, which):
         if self._device() is None:
-            self.setup_status.setText("Choose your microphone first, up top.")
+            self.setup_status.setText(
+                self.NO_MIC_TEXT if self._no_mic() else
+                "Choose your microphone first, up top.")
             return
         self._collect = []
         self.setup_status.setText("Stay quiet for 3 seconds..." if which == "noise"
@@ -316,7 +393,8 @@ class MainWindow(QMainWindow):
     def _show_prompt(self, prompt=None):
         self.prompt = prompt or self.prompts[self.index]
         p = self.prompt
-        self.take = None; self.confirm.setChecked(False)
+        self.take = None; self._take_flags = []
+        self.confirm.setChecked(False)
         self.take_status.setText("Nothing recorded yet.")
         self.situation.setText(p["situation"])
         bits = [p["mood"], p["context"], f"talking to: {p['person']}"]
@@ -351,6 +429,7 @@ class MainWindow(QMainWindow):
             self.take = self.store.root / "take.wav"
             audio.write_wav(self.take, samples, rate)
             info = audio.analyze(samples, rate)
+            self._take_flags = list(info["flags"])
             warnings = " ".join(audio.FLAG_WORDS[f] for f in info["flags"])
             self.take_status.setText(
                 f"Recorded {info['duration']:.1f} seconds at {rate} Hz. "
@@ -361,7 +440,9 @@ class MainWindow(QMainWindow):
             return
         d = self._device()
         if d is None:
-            self.take_status.setText("Choose your microphone first, up top.")
+            self.take_status.setText(
+                self.NO_MIC_TEXT if self._no_mic() else
+                "Choose your microphone first, up top.")
             return
         if self.mic.start(d, keep=True):
             self.recording = True; self.record_btn.setText("Stop")
@@ -370,7 +451,8 @@ class MainWindow(QMainWindow):
             self.take_status.setText("That mic would not start recording.")
 
     def _discard_take(self):
-        self.take = None; self.confirm.setChecked(False)
+        self.take = None; self._take_flags = []
+        self.confirm.setChecked(False)
         self.take_status.setText("Take thrown away. Record it again when ready.")
 
     def _keep(self):
@@ -383,20 +465,76 @@ class MainWindow(QMainWindow):
                 "Type the exact words you said and tick the box first. "
                 "A clip never gets saved with words you did not confirm.")
             return
-        if self.pending_redo_id:
-            clip = self.store.replace_clip(self.pending_redo_id, self.take,
-                                           self.prompt, words, True)
-            self.pending_redo_id = ""
-        else:
-            clip = self.store.save_clip(self.take, self.prompt, words, True)
-        if self.pending_saying_id:
-            self.store.update_saying(self.pending_saying_id, clip_id=clip["id"])
-            self.pending_saying_id = ""
+        if getattr(self, "_take_flags", None):
+            # A take with warnings can be kept (it is still a real saved
+            # sound), but the user hears the warning first and chooses.
+            # Default is No: record it again.
+            problems = ", ".join(self._take_flags)
+            box = QMessageBox(self)
+            box.setIcon(QMessageBox.Warning)
+            box.setWindowTitle("This take has problems")
+            box.setText(f"This take has warnings: {problems}. It will "
+                        "sound worse as your voice, and the program will "
+                        "not use it as your voice reference while you "
+                        "have a clean clip. Keep it anyway, or go back "
+                        "and record it again?")
+            keep_btn = box.addButton("Keep it anyway", QMessageBox.AcceptRole)
+            box.addButton("Record it again", QMessageBox.RejectRole)
+            box.setDefaultButton(box.buttons()[1])
+            box.exec()
+            if box.clickedButton() is not keep_btn:
+                self.take_status.setText(
+                    "Not kept. Record it again when ready - the take is "
+                    "still here until you do.")
+                return
+            self._flag_ok_ids.add(str(self.take))
+        # Save on a worker thread: the window stays usable and a busy
+        # bar shows it is working. Snapshot everything the worker needs.
+        # Results come back through MainWindow methods (not lambdas), so
+        # Qt queues them onto the window thread - lambdas would run in
+        # the worker thread and touch the window from the wrong thread.
+        take, prompt = self.take, dict(self.prompt)
+        redo_id, saying_id = self.pending_redo_id, self.pending_saying_id
+        self.pending_redo_id = ""; self.pending_saying_id = ""
+        self.keep_btn.setEnabled(False); self.keep_bar.setVisible(True)
+        self.take_status.setText("Saving your clip and cleaning the sound...")
+        def job():
+            if redo_id:
+                return self.store.replace_clip(redo_id, take, prompt, words, True)
+            return self.store.save_clip(take, prompt, words, True)
+        thread = QThread(self); worker = KeepWorker(job)
+        worker.moveToThread(thread)
+        thread.started.connect(worker.run)
+        worker.done.connect(self._on_keep_done)
+        worker.failed.connect(self._on_keep_failed)
+        self._keep_thread, self._keep_worker = thread, worker
+        self._keep_ctx = {"saying_id": saying_id, "redo_id": redo_id,
+                          "saying_id_restore": saying_id}
+        thread.start()
+
+    def _keep_finish(self):
+        self.keep_btn.setEnabled(True); self.keep_bar.setVisible(False)
+        if self._keep_thread is not None:
+            self._keep_thread.quit()
+
+    def _on_keep_done(self, clip):
+        self._keep_finish()
+        ctx, self._keep_ctx = self._keep_ctx or {}, None
+        if ctx.get("saying_id"):
+            self.store.update_saying(ctx["saying_id"], clip_id=clip["id"])
         self.refresh_voice()
-        self.take_status.setText("Kept. Raw master saved untouched, cleaned copy beside it.")
+        self.take_status.setText(
+            "Kept. Raw master saved untouched, cleaned copy beside it.")
         if self.prompts and self.index < len(self.prompts) - 1:
             self.index += 1; self._show_prompt()
             self.take_status.setText("Kept. Here is the next one.")
+
+    def _on_keep_failed(self, message):
+        self._keep_finish()
+        ctx, self._keep_ctx = self._keep_ctx or {}, None
+        self.pending_redo_id = ctx.get("redo_id", "")
+        self.pending_saying_id = ctx.get("saying_id_restore", "")
+        self.take_status.setText("That clip could not be saved: " + message)
 
     def _play(self, path):
         if path and Path(path).exists():
@@ -602,7 +740,11 @@ class MainWindow(QMainWindow):
         self.generate_btn = gen = QPushButton("Generate"); gen.clicked.connect(self._generate)
         play = QPushButton("Play result"); play.clicked.connect(lambda: self._play(self.result_wav))
         save = QPushButton("Save WAV"); save.clicked.connect(self._save_result)
-        row.addWidget(gen); row.addWidget(play); row.addWidget(save); v.addLayout(row)
+        self.cancel_btn = QPushButton("Cancel")
+        self.cancel_btn.clicked.connect(self._cancel_engine)
+        self.cancel_btn.setVisible(False)
+        row.addWidget(gen); row.addWidget(play); row.addWidget(save)
+        row.addWidget(self.cancel_btn); v.addLayout(row)
         self.speak_status = label(
             "Real laughs and reactions come from your saved reaction clips in "
             "My Voice - this version does not claim an engine can fake them.", "note")
@@ -619,8 +761,12 @@ class MainWindow(QMainWindow):
                 self.speak_sayings.addItem(item)
         mood = self.speak_mood.currentText()
         if mood:
-            self.reference, why = pick_reference(self.store.clips(), mood,
-                                                 person or None)
+            self.reference, why, self.reference_flagged = pick_reference(
+                self.store.clips(), mood, person or None)
+            if self.reference is not None and self.reference_flagged:
+                why += (" Warning: this clip has problems ("
+                        + ", ".join(self.reference.get("flags", []))
+                        + "). The program will ask before speaking with it.")
             self.reference_label.setText(why)
 
     def _insert_saying(self):
@@ -628,22 +774,60 @@ class MainWindow(QMainWindow):
         if item:
             self.speak_text.insertPlainText(item.data(Qt.UserRole) + " ")
 
-    def _run_engine(self, fn, on_progress, on_done, on_failed):
+    def _run_engine(self, fn, on_progress, on_done, on_failed, on_cancelled=None):
         if self._engine_thread is not None and self._engine_thread.isRunning():
             return False
         self.download_btn.setEnabled(False); self.generate_btn.setEnabled(False)
+        self.cancel_btn.setVisible(True); self.cancel_btn.setEnabled(True)
         thread = QThread(self); worker = EngineWorker(fn)
         worker.moveToThread(thread)
         thread.started.connect(worker.run)
-        worker.progress.connect(on_progress)
-        def finish():
-            self.download_btn.setEnabled(True); self.generate_btn.setEnabled(True)
-            thread.quit()
-        worker.done.connect(lambda r: (finish(), on_done(r)))
-        worker.failed.connect(lambda m: (finish(), on_failed(m)))
+        # Callbacks are stored, not connected: worker signals go to
+        # MainWindow methods so Qt queues them onto the window thread.
+        self._engine_callbacks = (on_done, on_failed, on_cancelled, on_progress)
+        worker.progress.connect(self._on_engine_progress)
+        worker.done.connect(self._on_engine_done)
+        worker.failed.connect(self._on_engine_failed)
+        worker.cancelled.connect(self._on_engine_cancelled)
         self._engine_thread, self._engine_worker = thread, worker
         thread.start()
         return True
+
+    def _on_engine_progress(self, frac, text):
+        callbacks = self._engine_callbacks
+        if callbacks and callbacks[3]:
+            callbacks[3](frac, text)
+
+    def _engine_finish(self):
+        self.download_btn.setEnabled(True); self.generate_btn.setEnabled(True)
+        self.cancel_btn.setVisible(False)
+        if self._engine_thread is not None:
+            self._engine_thread.quit()
+
+    def _on_engine_done(self, result):
+        callbacks, self._engine_callbacks = self._engine_callbacks, None
+        self._engine_finish()
+        if callbacks and callbacks[0]:
+            callbacks[0](result)
+
+    def _on_engine_failed(self, message):
+        callbacks, self._engine_callbacks = self._engine_callbacks, None
+        self._engine_finish()
+        if callbacks and callbacks[1]:
+            callbacks[1](message)
+
+    def _on_engine_cancelled(self):
+        callbacks, self._engine_callbacks = self._engine_callbacks, None
+        self._engine_finish()
+        if callbacks and callbacks[2]:
+            callbacks[2]()
+
+    def _cancel_engine(self):
+        if self._engine_worker is not None:
+            self._engine_worker.cancel()
+            self.cancel_btn.setEnabled(False)
+            self.speak_status.setText(
+                "Stopping... the part it is on right now finishes, then it stops.")
 
     def _download(self):
         st = engine.engine_status()
@@ -653,11 +837,32 @@ class MainWindow(QMainWindow):
             self.engine_progress.setValue(100)
             self.engine_label.setText(st["message"]); return
         self._run_engine(
-            lambda progress: engine.download_model(progress),
+            lambda progress, cancel: engine.download_model(progress, cancel),
             lambda f, text: (self.engine_progress.setValue(int(f * 100)),
                              self.engine_label.setText(text)),
             lambda _r: self.engine_label.setText(engine.engine_status()["message"]),
-            lambda m: self.engine_label.setText(m))
+            lambda m: self.engine_label.setText(m),
+            lambda: self.engine_label.setText(
+                "Download stopped. What already downloaded is kept - click "
+                "Download voice engine again and it picks up where it left off."))
+
+    def _confirm_flagged_reference(self, ref):
+        """Hard warning before speaking with a clip that has warnings.
+        Default is No. Returns True only if the user picks Use it anyway."""
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Warning)
+        box.setWindowTitle("This voice clip has problems")
+        box.setText(
+            "The only clip the program can use as your voice has warnings: "
+            + ", ".join(ref.get("flags", []))
+            + ". Speaking with it will sound worse. Record a clean scene "
+              "of about 10 to 15 seconds for a better voice, or use this "
+              "clip anyway?")
+        use_btn = box.addButton("Use it anyway", QMessageBox.AcceptRole)
+        box.addButton("Cancel", QMessageBox.RejectRole)
+        box.setDefaultButton(box.buttons()[1])
+        box.exec()
+        return box.clickedButton() is use_btn
 
     def _generate(self):
         text = self.speak_text.toPlainText().strip()
@@ -666,28 +871,48 @@ class MainWindow(QMainWindow):
             self.speak_status.setText("Type something first."); return
         if not mood:
             self.speak_status.setText("Choose a mood first - nothing is picked for you."); return
-        self.reference, why = pick_reference(
+        self.reference, why, self.reference_flagged = pick_reference(
             self.store.clips(), mood, self.speak_person.currentText() or None)
         self.reference_label.setText(why)
         if self.reference is None:
             self.speak_status.setText(why); return
+        if self.reference_flagged and not self._confirm_flagged_reference(self.reference):
+            self.speak_status.setText(
+                "Not generated. Record a clean scene and it will use that one.")
+            return
         out = self.store.root / "generated.wav"
         ref, words = (self.store.root / self.reference["cleaned_path"],
                       self.reference["transcript"])
         self.speak_status.setText(
             "Working. This can take a minute or more per sentence on a slow "
-            "PC, and the first time the engine also has to start up.")
+            "PC, and the first time the engine also has to start up. "
+            "Cancel stops it between sentences.")
         def done(path):
             self.result_wav = path
             self.speak_status.setText("Done. Play it, or Save WAV where you want it.")
         def failed(message):
             self.result_wav = None; self.speak_status.setText(message)
+        def cancelled():
+            self.result_wav = None
+            self.speak_status.setText(
+                "Stopped. Nothing was made - type and Generate again when ready.")
         self._run_engine(
-            lambda progress: engine.generate(text, ref, words, out,
-                                             progress=progress),
+            lambda progress, cancel: engine.generate(text, ref, words, out,
+                                                     progress=progress,
+                                                     cancel=cancel),
             lambda f, t: (self.engine_progress.setValue(int(f * 100)),
                           self.speak_status.setText(t)),
-            done, failed)
+            done, failed, cancelled)
+
+    def closeEvent(self, event):
+        # Never destroy a running worker thread with the window: ask
+        # the engine job to stop, then wait briefly for both workers.
+        if self._engine_worker is not None:
+            self._engine_worker.cancel()
+        for thread in (self._engine_thread, self._keep_thread):
+            if thread is not None and thread.isRunning():
+                thread.quit(); thread.wait(5000)
+        super().closeEvent(event)
 
     def _save_result(self):
         if not self.result_wav or not Path(self.result_wav).exists():

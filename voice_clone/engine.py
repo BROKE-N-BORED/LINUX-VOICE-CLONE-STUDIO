@@ -81,6 +81,30 @@ class EngineError(RuntimeError):
     """Plain-word engine failure the GUI can show as-is."""
 
 
+class EngineCancelled(EngineError):
+    """The user pressed Cancel. Not an error: the work stopped on
+    purpose, finished download parts are kept, and nothing is half
+    written as if it were done."""
+
+
+def _check_cancel(cancel):
+    if cancel is not None and cancel():
+        raise EngineCancelled("Stopped. You pressed Cancel.")
+
+
+def download_model(progress=None, cancel=None):
+    """Download the 9 pinned files flat into the app data dir.
+
+    Complete files (exact size) are skipped, partial .part files are resumed
+    with a Range request, and a file only gets its real name after its exact
+    byte size checks out - a half download never looks installed. `cancel`
+    is a zero-arg callable checked between chunks; when it says stop, an
+    EngineCancelled is raised and the partial .part file stays on disk so
+    the next download picks up where this one left off."""
+    _check_cancel(cancel)
+    return _download_model(progress, cancel)
+
+
 def model_dir():
     override = os.environ.get("VOICE_CLONE_ENGINE_DIR")
     if override:
@@ -127,16 +151,12 @@ def engine_status():
             "url": MODEL_URL, "price": MODEL_PRICE, "message": message}
 
 
-def download_model(progress=None):
-    """Download the 9 pinned files flat into the app data dir.
-
-    Complete files (exact size) are skipped, partial .part files are resumed
-    with a Range request, and a file only gets its real name after its exact
-    byte size checks out - a half download never looks installed."""
+def _download_model(progress=None, cancel=None):
     folder = model_dir()
     folder.mkdir(parents=True, exist_ok=True)
     done = 0
     for i, (name, size) in enumerate(MODEL_FILES, 1):
+        _check_cancel(cancel)
         final, part = folder / name, folder / (name + ".part")
         if final.exists() and final.stat().st_size == size:
             done += size
@@ -156,6 +176,7 @@ def download_model(progress=None):
                         have = 0  # server ignored the resume; start over
                     with open(part, "ab" if have else "wb") as f:
                         while True:
+                            _check_cancel(cancel)
                             chunk = r.read(1024 * 1024)
                             if not chunk:
                                 break
@@ -222,16 +243,21 @@ def _load_model():
     return _model
 
 
-def generate(text, reference_wav, reference_transcript, out_wav, progress=None):
+def generate(text, reference_wav, reference_transcript, out_wav, progress=None,
+             cancel=None):
     """Speak exactly `text` in the voice of `reference_wav`.
 
     reference_transcript is unused by this engine (Chatterbox-Nano clones
     from the clip alone); it stays in the signature because the library
-    keeps confirmed words for the later trained clone."""
+    keeps confirmed words for the later trained clone. `cancel` is a
+    zero-arg callable checked before the engine starts and between
+    sentences; a sentence already being spoken finishes, then the
+    whole job stops with EngineCancelled and no output file is written."""
     del reference_transcript  # unused by this engine, see docstring
     text = (text or "").strip()
     if not text:
         raise EngineError("Type something first.")
+    _check_cancel(cancel)  # Cancel pressed before it even starts
     reference_wav, out_wav = Path(reference_wav), Path(out_wav)
     if not _deps_present():
         raise EngineError(engine_status()["message"])
@@ -254,12 +280,14 @@ def generate(text, reference_wav, reference_transcript, out_wav, progress=None):
     except Exception:
         pass  # not plain PCM; the engine's own loader gets the final say
     chunks = split_sentences(text)
+    _check_cancel(cancel)
     with _lock:  # one model, loaded once, one generation at a time
         global _model_ref
         if progress:
             progress(0.0, "Starting the voice engine. The first time can "
                           "take a little while; after that it stays ready.")
         model = _load_model()
+        _check_cancel(cancel)
         try:
             import torch
             from . import audio
@@ -272,6 +300,7 @@ def generate(text, reference_wav, reference_transcript, out_wav, progress=None):
                 _model_ref = ref_key
             pieces = []
             for i, chunk in enumerate(chunks, 1):
+                _check_cancel(cancel)
                 if progress:
                     progress((i - 1) / len(chunks),
                              f"Speaking sentence {i} of {len(chunks)}. "

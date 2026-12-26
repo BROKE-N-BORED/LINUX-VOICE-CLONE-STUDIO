@@ -21,15 +21,19 @@ this version builds the labeled library it will need.
 ## Install (clicks only, no terminal)
 
 Double-click **Install-LINUX-VOICE-CLONE-STUDIO.desktop**. It installs the program and
-its free pieces by itself (about 2.3 GB on disk, no account), checks the
-install really worked, and puts **LINUX VOICE CLONE STUDIO** in the menu. Open it from
+its free pieces by itself (about 2.9 GB on disk counting the download
+cache, no account), checks the install really worked, and puts **LINUX VOICE CLONE STUDIO** in the menu.
+A progress window stays open the whole time and shows each step while it
+works. Open it from
 the menu, go to Type & Speak, and click **Download voice engine** once
-(about 1.9 GB more, so about 4.3 GB total). No terminal, ever.
+(about 1.9 GB more, so about 5 GB total). No terminal, ever.
 
 ## How to use it
 
 ### Record
 1. Pick your microphone at the top. Talk — the level bar should move.
+   If no microphone is plugged in, the app says so plainly and what to
+   check; **Refresh mics** looks again after you plug one in.
 2. Click **Check room noise** and stay quiet 3 seconds. Click **Check my
    level** and talk like normal. Same mic, same chair, about a hand's width
    from the mic every time.
@@ -63,9 +67,15 @@ invented for you.
 Type your words, pick a mood and who you are talking to (nothing is picked
 for you), click your saved sayings for that person to put them in, and the
 app shows which of your clips it would use as the voice reference and why.
-Click **Generate** and Chatterbox-Nano speaks your exact words in the voice
+A clean clip is always picked over one with warnings; if every usable
+clip has warnings, the app warns you hard and asks before speaking with
+one. Click **Generate** and Chatterbox-Nano speaks your exact words in the voice
 of that clip, sentence by sentence, then **Play result** or **Save WAV**.
-The window stays usable while it works. It never rewrites your text and
+The window stays usable while it works, and **Cancel** stops the engine
+download or a generation that is running (a stopped download keeps what
+already came down, and picks up from there next time). Keeping a clip
+also works in the background now, with a working bar, never a frozen
+window. It never rewrites your text and
 never claims an engine can invent your habits, laughs or pain reactions —
 saved real reaction clips are the honest path for those. (The engine has
 reaction tags on paper, but nobody has verified them by ear yet, so this

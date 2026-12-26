@@ -92,7 +92,15 @@ FLAG_WORDS = {
 
 
 def high_pass(samples, rate, cutoff=HIGH_PASS_HZ):
-    """2nd-order Butterworth high-pass (biquad)."""
+    """2nd-order Butterworth high-pass (biquad).
+
+    The filter math is one-sample-at-a-time, and the old per-sample
+    Python loop took seconds per clip and froze the window on Keep.
+    Same filter, faster road: the feedforward part is vector math, and
+    the feedback part is a convolution with the filter's own impulse
+    response, done by FFT. The impulse response dies out long before
+    the truncation length (its poles sit well inside the unit circle),
+    so the result matches the plain loop to float rounding."""
     w0 = 2 * math.pi * cutoff / rate
     alpha = math.sin(w0) / (2 * 0.7071)
     cos = math.cos(w0)
@@ -100,11 +108,25 @@ def high_pass(samples, rate, cutoff=HIGH_PASS_HZ):
     a0, a1, a2 = 1 + alpha, -2 * cos, 1 - alpha
     b0, b1, b2, a1, a2 = b0 / a0, b1 / a0, b2 / a0, a1 / a0, a2 / a0
     x = np.asarray(samples, dtype=np.float64)
-    y = np.zeros_like(x)
-    x1 = x2 = y1 = y2 = 0.0
-    for i, x0 in enumerate(x):  # clips are seconds long; plain loop is fine
-        y0 = b0 * x0 + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2
-        y[i] = y0; x2, x1, y2, y1 = x1, x0, y1, y0
+    if len(x) == 0:
+        return x.astype(np.float32)
+    drive = b0 * x.copy()
+    drive[1:] += b1 * x[:-1]
+    drive[2:] += b2 * x[:-2]
+    # Impulse response of 1 / (1 + a1 z^-1 + a2 z^-2), truncated where
+    # it has fully died out (8192 samples is far past that here).
+    hn = min(len(x), 8192)
+    h = np.empty(hn)
+    h1 = h2 = 0.0
+    for k in range(hn):
+        cur = (1.0 if k == 0 else 0.0) - a1 * h1 - a2 * h2
+        h[k] = cur; h2, h1 = h1, cur
+    if len(x) <= 8192:
+        y = np.convolve(drive, h)[:len(x)]
+    else:
+        size = 1 << int(np.ceil(np.log2(len(x) + hn)))
+        y = np.fft.irfft(np.fft.rfft(drive, size) * np.fft.rfft(h, size),
+                         size)[:len(x)]
     return y.astype(np.float32)
 
 
@@ -126,6 +148,17 @@ def trim_silence(samples, rate, pad_seconds=0.12):
     return samples[start:end]
 
 
+def _convolve_same(x, kernel):
+    """np.convolve(mode='same') for a centered kernel, by FFT when the
+    direct way would crawl (long clip, hundreds of kernel taps)."""
+    if len(x) * len(kernel) <= 4_000_000:
+        return np.convolve(x, kernel, mode="same")
+    size = 1 << int(np.ceil(np.log2(len(x) + len(kernel))))
+    full = np.fft.irfft(np.fft.rfft(x, size) * np.fft.rfft(kernel, size), size)
+    start = (len(kernel) - 1) // 2
+    return full[start:start + len(x)]
+
+
 def light_compress(samples, rate, threshold=0.45, ratio=2.0):
     """Very light, slow compression: only the loudest peaks come down a
     little, so level matching does not have to choose between quiet words
@@ -136,13 +169,13 @@ def light_compress(samples, rate, threshold=0.45, ratio=2.0):
     # ~10 ms smoothing window for the envelope
     win = max(1, int(rate * 0.01))
     kernel = np.ones(win, dtype=np.float32) / win
-    env = np.convolve(np.abs(x), kernel, mode="same")
+    env = _convolve_same(np.abs(x), kernel)
     gain = np.ones_like(x)
     over = env > threshold
     if np.any(over):
         target = threshold + (env[over] - threshold) / ratio
         gain[over] = target / np.maximum(env[over], 1e-9)
-    gain = np.convolve(gain, kernel, mode="same")  # smooth gain changes
+    gain = _convolve_same(gain, kernel)  # smooth gain changes
     return (x * np.clip(gain, 0.2, 1.0)).astype(np.float32)
 
 

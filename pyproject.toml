@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "voice-clone"
-version = "1.0.0"
+version = "1.1.0"
 description = "LINUX VOICE CLONE STUDIO: record scenes and how you talk, keep your sayings, type and speak."
 requires-python = ">=3.10"
 # Core, never optional: the GUI toolkit (full PySide6, because microphone

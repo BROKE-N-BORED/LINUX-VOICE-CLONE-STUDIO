@@ -218,15 +218,23 @@ def pick_reference(clips, mood, person=None):
     Hard rules, with reasons: confirmed transcript only (the engine is
     told these are his exact words), and never a short reaction clip -
     a 1-second laugh or toe-stub is a saved real sound, not enough voice
-    to clone from. Among real candidates: mood first, then the person he
-    was talking to, then duration in range, no flags, clean level."""
+    to clone from. A clip with warnings (clipped, too quiet, background
+    noise) is never picked while a clean clip exists; if every usable
+    clip has warnings, the best of them comes back with flagged=True so
+    the app can warn hard and let the user choose before generating.
+    Among real candidates: mood first, then the person he was talking
+    to, then duration in range, no flags, clean level.
+    Returns (clip, why, flagged)."""
     candidates = [c for c in clips if c.get("transcript_confirmed")
                   and c.get("duration_cleaned", 0) >= 6.0
                   and c.get("kind") != "reaction"]
     if not candidates:
         return None, ("No usable reference clip yet. Record a scene of "
                       "about 10 to 15 seconds and confirm the words first. "
-                      "Short reaction clips do not count as a voice reference.")
+                      "Short reaction clips do not count as a voice reference."), False
+    clean = [c for c in candidates if not c.get("flags")]
+    pool = clean if clean else candidates
+    flagged = not clean
     def score(c):
         s, why = 0, []
         if mood and c["mood"] == mood:
@@ -245,7 +253,7 @@ def pick_reference(clips, mood, person=None):
         if 0.05 <= c.get("rms", 0) <= 0.25:
             s += 10; why.append("good level")
         return s, why
-    best = max(candidates, key=lambda c: score(c)[0])
+    best = max(pool, key=lambda c: score(c)[0])
     _, why = score(best)
     return best, (f"Using your clip '{best['situation']}' because it is "
-                  + ", ".join(why) + ".")
+                  + ", ".join(why) + "."), flagged

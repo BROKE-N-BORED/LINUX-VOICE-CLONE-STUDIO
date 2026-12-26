@@ -37,4 +37,4 @@ def build(out):
 
 
 if __name__ == "__main__":
-    print(build(sys.argv[1] if len(sys.argv) > 1 else HERE / "LINUX-VOICE-CLONE-STUDIO-v1.0.0.zip"))
+    print(build(sys.argv[1] if len(sys.argv) > 1 else HERE / "LINUX-VOICE-CLONE-STUDIO-v1.1.0.zip"))
